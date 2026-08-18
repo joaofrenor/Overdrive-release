@@ -1661,8 +1661,29 @@ public class AccSentryDaemon {
 
     // ==================== WAKELOCK MANAGEMENT ====================
 
+    /**
+     * Self-expiry bound for AccSentry:Core. The master loop refreshes it every
+     * {@link #WAKE_LOCK_REFRESH_EVERY_TICKS} ticks, so while the loop is healthy the
+     * lock is continuously held exactly as before; if the loop wedges (thread hung on
+     * a HAL/binder call but the process stays alive), the lock now self-expires
+     * within this bound instead of pinning the AP — and the 12 V battery — forever.
+     */
+    private static final long WAKE_LOCK_TIMEOUT_MS = 30L * 60 * 1000;
+    /** Refresh cadence in master-loop ticks (30 × 10 s = 5 min), mirroring the
+     *  tiered-tick pattern used by ISP_VOTE_REASSERT_EVERY_TICKS. */
+    private static final long WAKE_LOCK_REFRESH_EVERY_TICKS = 30;
+
     private static synchronized void acquireWakeLock() {
-        if (wakeLock != null && wakeLock.isHeld()) return;
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                // Timed lock with refcounting off: a repeat acquire only refreshes
+                // the expiry, there is no count to unwind.
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            } catch (Exception e) {
+                log("WakeLock refresh error: " + e.getMessage());
+            }
+            return;
+        }
         if (appContext == null) return;
 
         try {
@@ -1670,10 +1691,26 @@ public class AccSentryDaemon {
             PowerManager pm = (PowerManager) permissiveContext.getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AccSentry:Core");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
-            log("WakeLock Acquired");
+            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            log("WakeLock Acquired (timeout " + (WAKE_LOCK_TIMEOUT_MS / 60000) + " min)");
         } catch (Exception e) {
             log("WakeLock Error: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Extend the timed lock's expiry ONLY if it is currently held. Unlike
+     * {@link #acquireWakeLock()} this can never resurrect a lock that was
+     * deliberately released (G3/G4 onOnly paths) — safe to call from threads that
+     * run in every mode, like the ACC state heartbeat.
+     */
+    private static synchronized void refreshWakeLockIfHeld() {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            } catch (Exception e) {
+                log("WakeLock refresh error: " + e.getMessage());
+            }
         }
     }
 
@@ -4483,6 +4520,13 @@ public class AccSentryDaemon {
 
             while (running && isKeepAliveCommitCurrent(transitionGeneration)) {
                 try {
+                    // 0. Refresh the timed AccSentry:Core wakelock (every 5 min).
+                    //    See WAKE_LOCK_TIMEOUT_MS — a healthy loop keeps the lock
+                    //    continuously held; only a wedged loop lets it lapse.
+                    if (tick % WAKE_LOCK_REFRESH_EVERY_TICKS == 0) {
+                        acquireWakeLock();
+                    }
+
                     // 1. Maintain Network Interface Stability
                     if (!isKeepAliveCommitCurrent(transitionGeneration)) break;
                     ensureWifiEnabled(transitionGeneration);
@@ -6358,6 +6402,7 @@ public class AccSentryDaemon {
         }
         accHeartbeatThread = new Thread(() -> {
             log("ACC state heartbeat started (30s interval)");
+            long beat = 0;
             while (running
                     && !Thread.currentThread().isInterrupted()) {
                 try {
@@ -6366,6 +6411,14 @@ public class AccSentryDaemon {
                     return;
                 }
                 try {
+                    // Refresh the timed AccSentry:Core lock every 10 beats (5 min).
+                    // This thread runs in EVERY mode — it is what keeps the lock
+                    // from lapsing while DRIVING, when the parked master loop (the
+                    // other refresh site) isn't running. Held-only refresh, so a
+                    // G3/G4 deliberate release stays released.
+                    if (++beat % 10 == 0) {
+                        refreshWakeLockIfHeld();
+                    }
                     pumpFallbackReconcilerRetries();
                     long callbackSequenceBeforeRead =
                             currentAccObservationSequence();

@@ -55,6 +55,12 @@ class DaemonKeepaliveService : Service() {
         private const val SUMMARY_NOTIFICATION_ID = 19875
         private const val SUMMARY_CHANNEL_ID = "overdrive_status_summary"
 
+        /** Self-expiry bound for the keep-alive wakelock (leak containment only). */
+        private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60 * 1000
+        /** Re-arm cadence — refreshes the timeout at half its span so an alive
+         *  service never lets the lock lapse. */
+        private const val WAKE_LOCK_REARM_MS = 15L * 60 * 1000
+
         fun start(context: Context) {
             val intent = Intent(context, DaemonKeepaliveService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -72,6 +78,25 @@ class DaemonKeepaliveService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenOffReceiver: ScreenOffReceiver? = null
     private var powerStateReceiver: BroadcastReceiver? = null
+
+    // Timeout + re-arm for the keep-alive wakelock. While this service is alive the
+    // re-arm refreshes the timeout well before expiry, so the lock is continuously
+    // held exactly as before; the difference is only in failure: if the process is
+    // wedged or the lock leaks past onDestroy, it now self-expires within
+    // WAKE_LOCK_TIMEOUT_MS instead of pinning the CPU (and the 12 V battery) forever.
+    // With setReferenceCounted(false), a repeat acquire(timeout) just refreshes the
+    // timeout — no count to unwind. Pattern as in BatteryVoltageMonitorV2.
+    private val wakeLockRearmHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val wakeLockRearmRunnable = object : Runnable {
+        override fun run() {
+            try {
+                wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+            } catch (e: Exception) {
+                Log.w(TAG, "WakeLock re-arm failed: ${e.message}")
+            }
+            wakeLockRearmHandler.postDelayed(this, WAKE_LOCK_REARM_MS)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -365,15 +390,18 @@ class DaemonKeepaliveService : Service() {
                 "Overdrive:DaemonKeepalive"
             ).apply {
                 setReferenceCounted(false)
-                acquire()
+                acquire(WAKE_LOCK_TIMEOUT_MS)
             }
-            Log.i(TAG, "WakeLock acquired")
+            wakeLockRearmHandler.removeCallbacks(wakeLockRearmRunnable)
+            wakeLockRearmHandler.postDelayed(wakeLockRearmRunnable, WAKE_LOCK_REARM_MS)
+            Log.i(TAG, "WakeLock acquired (timeout ${WAKE_LOCK_TIMEOUT_MS / 60000} min, re-armed)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acquire WakeLock: ${e.message}")
         }
     }
-    
+
     private fun releaseWakeLock() {
+        wakeLockRearmHandler.removeCallbacks(wakeLockRearmRunnable)
         wakeLock?.let {
             if (it.isHeld) {
                 it.release()
