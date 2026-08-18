@@ -45,6 +45,15 @@ class DaemonLauncher(
         // a log left oversized by a previous run) then every interval while the
         // daemon is alive. 4h keeps wakeups negligible on a parked car.
         const val LOG_POLL_INTERVAL_SEC = 14_400  // 4 hours
+        // Inner sleep tick of the log-rotate poller. Every tick costs a subshell
+        // wake + a `sleep` fork per supervised daemon, forever — at 60 s that was
+        // ~1,440 forks/day/daemon (~4,300+/day across the usual 3) purely to
+        // accumulate a counter toward the 4 h size check. 300 s cuts that 5×
+        // while keeping every property the coprocess doc comment relies on:
+        // an orphaned `sleep` drains in ≤5 min (vs a 4 h orphan piling up
+        // against the phantom-process cap), and the poller still self-exits
+        // within one tick of the daemon dying.
+        const val LOG_POLL_TICK_SEC = 300  // 5 minutes
 
         // Process names for daemon identification
         private const val CAMERA_DAEMON_PROCESS = "byd_cam_daemon"
@@ -138,16 +147,19 @@ class DaemonLauncher(
          * keeps its writes flowing to the same file. An rm would strand the fd
          * on the unlinked inode and the log would silently stop updating.
          *
-         * Sleep cadence: the poller sleeps in 60s increments and only truncates
-         * once the accumulated elapsed time crosses [LOG_POLL_INTERVAL_SEC],
-         * rather than one big `sleep $LOG_POLL_INTERVAL_SEC`. This matters on a
-         * crash-looping daemon: when the outer loop kills the poller subshell
-         * mid-sleep, the in-flight `sleep` child is orphaned to init and runs to
-         * completion — a 60s orphan drains harmlessly, a 4h orphan would pile up
-         * (one per respawn) against the phantom-process cap. The short loop also
-         * lets the poller self-exit within ~60s of the daemon dying (its
-         * `kill -0` check fails on the next tick) instead of lingering up to 4h.
-         * Same 60s-tick shape the zrok edge probe already uses.
+         * Sleep cadence: the poller sleeps in [LOG_POLL_TICK_SEC] (5 min)
+         * increments and only truncates once the accumulated elapsed time
+         * crosses [LOG_POLL_INTERVAL_SEC], rather than one big
+         * `sleep $LOG_POLL_INTERVAL_SEC`. This matters on a crash-looping
+         * daemon: when the outer loop kills the poller subshell mid-sleep, the
+         * in-flight `sleep` child is orphaned to init and runs to completion —
+         * a ≤5-min orphan drains harmlessly, a 4h orphan would pile up (one per
+         * respawn) against the phantom-process cap. The short loop also lets
+         * the poller self-exit within one tick of the daemon dying (its
+         * `kill -0` check fails on the next tick) instead of lingering up to
+         * 4h. Same tick shape as the zrok edge probe, whose 60s cadence stays —
+         * that one is functional edge-health detection, this one only feeds a
+         * 4h counter, hence the slower tick.
          *
          * The caller MUST:
          *   1. background the daemon and capture its pid into [daemonPidVar],
@@ -163,15 +175,15 @@ class DaemonLauncher(
             // Kill our own in-flight `sleep` child (and only it) when the outer
             // loop signals us via `kill $pollerPidVar`. Without this the
             // backgrounded `sleep` is orphaned to init and lives out its full
-            // 60s on every respawn. NOT `kill 0` — that would signal the entire
+            // tick on every respawn. NOT `kill 0` — that would signal the entire
             // process group, including the daemon and the watchdog itself.
             "    trap 'kill \$SLEEP_PID 2>/dev/null; exit 0' TERM",
             "    LOG_ELAPSED=0",
             "    while kill -0 \$$daemonPidVar 2>/dev/null; do",
-            "      sleep 60 &",
+            "      sleep $LOG_POLL_TICK_SEC &",
             "      SLEEP_PID=\$!",
             "      wait \$SLEEP_PID",
-            "      LOG_ELAPSED=\$((LOG_ELAPSED + 60))",
+            "      LOG_ELAPSED=\$((LOG_ELAPSED + $LOG_POLL_TICK_SEC))",
             "      if [ \$LOG_ELAPSED -ge $LOG_POLL_INTERVAL_SEC ]; then",
             "        LOG_ELAPSED=0",
             "        if [ -f \"\$LOG_FILE\" ]; then",
