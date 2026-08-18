@@ -81,10 +81,19 @@ class ProcessRevivalReceiver : BroadcastReceiver() {
         //
         // Tightened from 8 min → 5 min so worst-case "MainActivity +
         // watchdog + daemon all dead" recovery is 5-8 min instead of
-        // 8-13 min. Wake cost: ~288 wakes/day at 5min vs ~180/day at 8min;
-        // each wake is ~50-100ms CPU + radio init, so the delta is tens
-        // of seconds of additional CPU per day on a parked car —
-        // negligible on the 12V auxiliary.
+        // 8-13 min. Wake cost: ~288 wakes/day at 5min vs ~180/day at 8min
+        // (×2 with the backup chain); each wake is ~50-100ms CPU + radio
+        // init, so the delta is tens of seconds of additional CPU per day
+        // on a parked car — negligible on the 12V auxiliary.
+        //
+        // PARKED RELAXATION (config-gated, default = this cadence): when the
+        // screen is off at schedule() time, the interval comes from
+        // power.parkedRevivalMinutes instead (default 5 = identical to this
+        // constant, so out-of-box behaviour is unchanged). A user who raises
+        // it to e.g. 30 drops a parked night from ~576 to ~96 wakes/day,
+        // accepting a correspondingly longer everything-died recovery. The
+        // chain re-arms on every firing, so the choice re-evaluates each
+        // cycle and snaps back to 5 min the moment the screen is on.
         //
         // Note: AccSentryDaemon's in-process 10s loop dominates when the
         // daemon process is alive, so this interval ONLY matters during
@@ -148,17 +157,24 @@ class ProcessRevivalReceiver : BroadcastReceiver() {
             }
             val now = System.currentTimeMillis()
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val intervalMs = revivalIntervalMs(
+                isScreenInteractive(context),
+                com.overdrive.app.config.UnifiedConfigManager.getParkedRevivalIntervalMinutes(),
+            )
+            if (intervalMs != INTERVAL_MS) {
+                Log.i(TAG, "Parked revival cadence: ${intervalMs / 60000} min")
+            }
 
             buildPendingIntent(context, PRIMARY_REQUEST_CODE, "primary", flags)?.let { pi ->
                 try {
                     alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP, now + INTERVAL_MS, pi,
+                        AlarmManager.RTC_WAKEUP, now + intervalMs, pi,
                     )
                 } catch (e: SecurityException) {
                     // API 31+ without SCHEDULE_EXACT_ALARM — fall back to inexact.
                     Log.w(TAG, "Exact alarm denied, falling back to inexact: ${e.message}")
                     alarmManager.setAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP, now + INTERVAL_MS, pi,
+                        AlarmManager.RTC_WAKEUP, now + intervalMs, pi,
                     )
                 }
             }
@@ -166,15 +182,36 @@ class ProcessRevivalReceiver : BroadcastReceiver() {
             buildPendingIntent(context, BACKUP_REQUEST_CODE, "backup", flags)?.let { pi ->
                 try {
                     alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP, now + INTERVAL_MS + BACKUP_OFFSET_MS, pi,
+                        AlarmManager.RTC_WAKEUP, now + intervalMs + BACKUP_OFFSET_MS, pi,
                     )
                 } catch (e: SecurityException) {
                     alarmManager.setAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP, now + INTERVAL_MS + BACKUP_OFFSET_MS, pi,
+                        AlarmManager.RTC_WAKEUP, now + intervalMs + BACKUP_OFFSET_MS, pi,
                     )
                 }
             }
         }
+
+        /**
+         * Pure cadence decision, extracted for JVM tests. Interactive always uses
+         * the fixed [INTERVAL_MS]; parked uses the configured minutes, clamped to
+         * [1, 60] so a corrupt config value can neither spin the alarm chain hot
+         * nor push recovery out by hours. The backup alarm's +[BACKUP_OFFSET_MS]
+         * rides on whichever primary was chosen (chain-repair semantics unchanged).
+         */
+        internal fun revivalIntervalMs(interactive: Boolean, parkedMinutes: Int): Long =
+            if (interactive) INTERVAL_MS
+            else parkedMinutes.coerceIn(1, 60) * 60_000L
+
+        /** Fail-open to "interactive" (the shipping 5-min cadence): a failed read
+         *  must never relax the revival chain. */
+        private fun isScreenInteractive(context: Context): Boolean =
+            try {
+                (context.getSystemService(Context.POWER_SERVICE)
+                    as? android.os.PowerManager)?.isInteractive ?: true
+            } catch (t: Throwable) {
+                true
+            }
 
         /**
          * Cancel both revival alarms. Used by "Vehicle ON only" mode (G6) to stand the
