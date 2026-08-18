@@ -67,6 +67,17 @@ class DaemonStartupManager(
         private const val TAG = "DaemonStartup"
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L  // 30 seconds
 
+        /**
+         * Pure cadence decision, extracted for JVM tests. Interactive always uses
+         * the fixed [HEALTH_CHECK_INTERVAL_MS]; parked uses the configured
+         * seconds, clamped to [30, 600] so a corrupt config value can neither
+         * make the check hotter than shipping nor push daemon-crash recovery out
+         * by hours.
+         */
+        internal fun healthCheckDelayMs(interactive: Boolean, parkedSeconds: Int): Long =
+            if (interactive) HEALTH_CHECK_INTERVAL_MS
+            else parkedSeconds.coerceIn(30, 600) * 1000L
+
         val CORE_DAEMONS: List<DaemonType> = listOf(
             DaemonType.CAMERA_DAEMON,
             DaemonType.SENTRY_DAEMON,
@@ -916,14 +927,37 @@ class DaemonStartupManager(
         // Scheduled on the dedicated health-check looper, NOT the main looper —
         // see healthCheckHandler. healthCheckRunning (AtomicBoolean) remains the
         // authoritative stop signal, so cleanup()/stopHealthChecks() still halt
-        // the loop exactly as before; cadence and probe logic are unchanged.
+        // the loop exactly as before; probe logic is unchanged.
+        //
+        // The delay is chosen PER ARM: interactive keeps the fixed 30 s cadence;
+        // screen-off (parked) uses power.parkedHealthCheckSeconds (default 30 =
+        // identical to today). Each tick costs an adb/dadb shell session + one
+        // `ps -A` /proc walk against the SHARED system adbd, so a user raising
+        // the parked value trades daemon-crash-recovery latency for that load —
+        // opt-in only. Both inputs are read live each arm (isInteractive is one
+        // binder read; the config read is mtime-gated) so a mode or knob flip
+        // applies on the next tick without a restart — same rationale as G6 in
+        // SentryDaemon's location monitor.
         healthCheckHandler.postDelayed({
             if (healthCheckRunning.get()) {
                 runHealthCheck()
                 scheduleNextHealthCheck()
             }
-        }, HEALTH_CHECK_INTERVAL_MS)
+        }, healthCheckDelayMs(
+            isScreenInteractive(),
+            com.overdrive.app.config.UnifiedConfigManager.getParkedHealthCheckSeconds(),
+        ))
     }
+
+    /** Fail-open to "interactive" (the shipping 30 s cadence): a failed read must
+     *  never slow crash recovery while actually driving. */
+    private fun isScreenInteractive(): Boolean =
+        try {
+            (context.getSystemService(Context.POWER_SERVICE)
+                as? android.os.PowerManager)?.isInteractive ?: true
+        } catch (t: Throwable) {
+            true
+        }
 
     private fun runHealthCheck() {
         // Build the candidate list first (cheap in-memory / file gates), then pay
