@@ -7515,6 +7515,16 @@ public class CameraDaemon {
                                 "schedule suppression commit")) {
                             return;
                         }
+                        // The checker is the ONLY component that arms sentry
+                        // when the schedule window opens mid-park — without it,
+                        // parking before the window means sentry never arms for
+                        // the whole park (the checker start at the end of
+                        // startSentryPipeline is unreachable from this early
+                        // return). startScheduleChecker is generation-scoped
+                        // and single-flight, so the later call for the same
+                        // generation stays a no-op.
+                        log("SCHEDULE: starting schedule checker while suppressed so window-start can arm sentry");
+                        startScheduleChecker(transitionGeneration);
                         return;  // SD card is mounted + watchdog running, just skip surveillance
                     }
                 } catch (Exception e) {

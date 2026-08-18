@@ -7937,11 +7937,23 @@ public class GpuSurveillancePipeline {
 
     /**
      * Checks if running.
-     * 
+     *
      * @return true if running
      */
     public boolean isRunning() {
         return running;
+    }
+
+    /**
+     * True while the pipeline is in SURVEILLANCE mode OR the engine reports an
+     * armed session — the engine read is authoritative even when a
+     * stopRecording desync left {@code currentMode} at IDLE (see the WS-idle
+     * sentryActive snapshot). Keep-alive consumers must never tear down an
+     * armed sentry. Volatile reads only — safe from any thread.
+     */
+    public boolean isSurveillanceKeepAlive() {
+        SurveillanceEngineGpu sen = sentry;
+        return currentMode == Mode.SURVEILLANCE || (sen != null && sen.isActive());
     }
 
     /**

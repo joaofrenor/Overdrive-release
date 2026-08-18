@@ -112,6 +112,12 @@ public class RecordingModeManager {
         // (e.g. proximity parked in P) must NOT tear the camera down while BS
         // wants it.
         pipeline.setKeepAlivePredicate(() -> {
+            // Armed sentry is a keep-alive consumer in its OWN right (mirrors
+            // the WS-idle sentryActive snapshot; this makes the predicate
+            // itself authoritative for any future consumer — during sentry
+            // modeActive is false and no RMM mode holds the camera, so without
+            // this rung the predicate reports "tear it down").
+            if (pipeline.isSurveillanceKeepAlive()) return true;
             if (bsKeepWarmActive()) return true;
             // Camera-view (show-camera overlay) is an independent keep-warm reason, same as
             // blind-spot: while it is active the camera/rails stay up regardless of recording
