@@ -1649,9 +1649,42 @@ public class SurveillanceIpcServer implements Runnable {
             com.overdrive.app.monitor.GpsMonitor.getInstance()
                 .updateFromIpc(lat, lng, speed, heading, accuracy, time, altitude, fixElapsedMs,
                         verticalAccuracy, altitudeIsMsl);
-            
+
+            touchLocationSidecarHeartbeat();
+
         } catch (Exception e) {
             logger.error("Failed to update GPS", e);
+        }
+    }
+
+    private volatile long lastHeartbeatTouchMs = 0L;
+
+    /**
+     * Liveness heartbeat for SentryDaemon's location monitor. This daemon process runs
+     * with shell-level access and CAN write /data/local/tmp; the sidecar itself
+     * (untrusted_app) cannot, which is why the receiver of its UPDATE_GPS stream
+     * publishes the heartbeat on its behalf. Throttled so the 1 Hz stream costs one
+     * utimes/write per MIN_TOUCH_INTERVAL_MS, letting SentryDaemon replace its
+     * per-15s `dumpsys activity services` fork with a stat() of this file.
+     */
+    private void touchLocationSidecarHeartbeat() {
+        long now = System.currentTimeMillis();
+        if (now - lastHeartbeatTouchMs
+                < com.overdrive.app.ui.model.LocationSidecarHeartbeat.MIN_TOUCH_INTERVAL_MS) {
+            return;
+        }
+        lastHeartbeatTouchMs = now;
+        try {
+            java.io.File f = new java.io.File(
+                    com.overdrive.app.ui.model.LocationSidecarHeartbeat.PATH);
+            if (!f.exists() || !f.setLastModified(now)) {
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                    out.write('1');
+                }
+            }
+        } catch (Exception e) {
+            // Best-effort: on failure SentryDaemon simply keeps its dumpsys fallback.
+            logger.debug("Heartbeat touch failed: " + e.getMessage());
         }
     }
 

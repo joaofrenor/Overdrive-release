@@ -859,12 +859,32 @@ public class SentryDaemon {
                     }
                     firstCheck = false;
                     
-                    // Check if Location service is running
-                    String result = execShell("dumpsys activity services " + LOCATION_SERVICE_NAME + " 2>/dev/null");
-                    
-                    boolean isRunning = result.contains("ServiceRecord") &&
-                                       result.contains("app=ProcessRecord") &&
-                                       !result.contains("app=null");
+                    // Check if Location service is running. Stat-first: the sidecar's
+                    // UPDATE_GPS stream into CameraDaemon touches a heartbeat file
+                    // (see LocationSidecarHeartbeat — the sidecar's own untrusted_app
+                    // UID can't write /data/local/tmp, so the receiving daemon
+                    // publishes it). A fresh heartbeat proves the whole pipeline is
+                    // alive for the price of one stat(), replacing the previous
+                    // unconditional `dumpsys activity services` fork + binder dump
+                    // every 15 s (5,760/day). Only when the heartbeat is stale or
+                    // missing (sidecar dead, CameraDaemon down, or a pre-heartbeat
+                    // APK) do we run the exact same dumpsys probe as before — so the
+                    // restart decision and its inputs are unchanged, dumpsys is just
+                    // demoted from steady-state cost to confirmation step.
+                    long heartbeatMtime = new java.io.File(
+                            com.overdrive.app.ui.model.LocationSidecarHeartbeat.PATH)
+                            .lastModified();
+                    boolean isRunning;
+                    if (com.overdrive.app.ui.model.LocationSidecarHeartbeat.isFresh(
+                            heartbeatMtime, System.currentTimeMillis())) {
+                        isRunning = true;
+                    } else {
+                        String result = execShell("dumpsys activity services " + LOCATION_SERVICE_NAME + " 2>/dev/null");
+
+                        isRunning = result.contains("ServiceRecord") &&
+                                    result.contains("app=ProcessRecord") &&
+                                    !result.contains("app=null");
+                    }
 
                     if (!isRunning) {
                         // GATE (G6): in "Vehicle ON only" mode, don't re-exec shell +
