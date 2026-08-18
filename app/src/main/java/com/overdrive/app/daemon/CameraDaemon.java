@@ -188,6 +188,14 @@ public class CameraDaemon {
     private static Thread accOnDisarmWatchdog = null;
     private static long accOnDisarmWatchdogGeneration;
     private static final long ACC_ON_DISARM_POLL_INTERVAL_MS = 5_000;
+    // Consecutive clean hardware-ON polls (5s apart) required before the
+    // disarm watchdog admits ACC-ON. Mirrors RecordingModeManager.
+    // confirmHardwareAccOff: the HAL power level momentarily flaps, and a
+    // single transient clean reading must not disarm a parked sentry
+    // session. A REAL ignition-on is still delivered immediately by the
+    // AccSentry IPC — this watchdog is the missed-IPC fallback, so +5s
+    // latency is acceptable.
+    private static final int ACC_ON_DISARM_CONFIRMATIONS = 2;
     private static final long DOOR_LOCK_ARM_TIMEOUT_MS = 60_000;  // 60s grace period
     private static final long UNLOCK_POLL_INTERVAL_MS = 5_000;
     private static final int DOOR_STATE_INVALID = 0;
@@ -4959,6 +4967,7 @@ public class CameraDaemon {
             worker = new Thread(() -> {
                 try {
                     log("ACC-ON disarm watchdog started");
+                    int consecutiveCleanOn = 0;
                     while (true) {
                         try {
                             Thread.sleep(
@@ -4988,13 +4997,23 @@ public class CameraDaemon {
                             return;
                         }
                         if (!probe.accIsOff && probe.trustworthy) {
-                            log("ACC-ON disarm watchdog: clean hardware ON observation");
+                            consecutiveCleanOn++;
+                            if (consecutiveCleanOn < ACC_ON_DISARM_CONFIRMATIONS) {
+                                log("ACC-ON disarm watchdog: clean hardware ON observation ("
+                                    + consecutiveCleanOn + "/" + ACC_ON_DISARM_CONFIRMATIONS
+                                    + ") — awaiting confirmation next poll");
+                                continue;
+                            }
+                            log("ACC-ON disarm watchdog: clean hardware ON confirmed across "
+                                + consecutiveCleanOn + " polls");
                             onObservedAccStateChanged(
                                 false,
                                 observationGeneration,
                                 "disarm-watchdog");
                             return;
                         }
+                        // OFF or untrustworthy — restart the confirmation run.
+                        consecutiveCleanOn = 0;
                         if (!probe.accIsOff && !probe.trustworthy
                                 && surveillanceEnabled) {
                             log("ACC-ON disarm watchdog: ignoring untrustworthy ON default");
