@@ -123,6 +123,98 @@ class DaemonStopGateTest {
         )
     }
 
+    // ---- content+age-aware relaunch policy: stale post-update transients unblock ----
+
+    private val STALE_AFTER = 10 * 60_000L
+    private fun age(map: Map<String, Long?>) = { p: String -> map[p] }
+
+    private fun decide(
+        exists: (String) -> Boolean,
+        head: Map<String, String?> = emptyMap(),
+        ages: Map<String, Long?> = emptyMap()
+    ) = DaemonStopGate.relaunchDecision(
+        SENTINEL, MARKER, exists, firstLine(head), age(ages), STALE_AFTER
+    )
+
+    @Test
+    fun decision_allowsWhenNothingPresent() {
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.ALLOWED, decide(present())
+        )
+    }
+
+    @Test
+    fun decision_parkedMarkerAlwaysBlocks() {
+        // Even a stale transient sentinel must not unblock a parked stack.
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.BLOCKED,
+            decide(
+                present(SENTINEL, MARKER),
+                mapOf(SENTINEL to "disabled by post-update reset at Tue"),
+                mapOf(SENTINEL to STALE_AFTER + 1)
+            )
+        )
+    }
+
+    @Test
+    fun decision_userStopFirstLinesAlwaysBlock() {
+        for (head in listOf("disabled at 2026-08-18 09:00:00", "disabled by ui at Tue Aug 18")) {
+            org.junit.Assert.assertEquals(
+                "user stop must block regardless of age: $head",
+                DaemonStopGate.RelaunchDecision.BLOCKED,
+                decide(
+                    present(SENTINEL),
+                    mapOf(SENTINEL to head),
+                    mapOf(SENTINEL to STALE_AFTER + 1)
+                )
+            )
+        }
+    }
+
+    @Test
+    fun decision_freshTransientBlocks() {
+        // The reset script is still running (or just ran) — honor its sentinel.
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.BLOCKED,
+            decide(
+                present(SENTINEL),
+                mapOf(SENTINEL to "disabled by post-update reset at Tue"),
+                mapOf(SENTINEL to 5_000L)
+            )
+        )
+    }
+
+    @Test
+    fun decision_staleTransientAllowsWithCleanup() {
+        // The wedge this policy exists for: the reset script's closing rm was lost.
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.ALLOWED_STALE_TRANSIENT,
+            decide(
+                present(SENTINEL),
+                mapOf(SENTINEL to "disabled by post-update reset at Tue"),
+                mapOf(SENTINEL to STALE_AFTER + 1)
+            )
+        )
+    }
+
+    @Test
+    fun decision_unreadableContentOrAgeFailsClosed() {
+        // Present but unreadable first line → user stop (blocked).
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.BLOCKED,
+            decide(present(SENTINEL), mapOf(SENTINEL to null), mapOf(SENTINEL to STALE_AFTER + 1))
+        )
+        // Transient text but unreadable age → blocked (cannot prove staleness).
+        org.junit.Assert.assertEquals(
+            DaemonStopGate.RelaunchDecision.BLOCKED,
+            decide(
+                present(SENTINEL),
+                mapOf(SENTINEL to "disabled by post-update reset at Tue"),
+                mapOf(SENTINEL to null)
+            )
+        )
+    }
+
     // ---- the two policies must not be interchangeable ----
 
     @Test
