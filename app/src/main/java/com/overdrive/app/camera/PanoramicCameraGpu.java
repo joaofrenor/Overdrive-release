@@ -4333,8 +4333,16 @@ public class PanoramicCameraGpu {
                     if (USE_OEM_SURFACE_TEXTURE_PATH && stallClock <= 0) {
                         stallClock = lastCameraStartTime;
                     }
+                    // Stand down while a close/open we don't own is in flight
+                    // (same gate as the dead-slot branch above): during the
+                    // ACC-ON handoff reopen the stall clock still points at the
+                    // last pre-reopen frame, and every tick here would queue a
+                    // restartCameraAfterError post that can drain AFTER the
+                    // reopen releases the flag — tearing down the just-reopened
+                    // camera inside its first-frame window.
                     if (!cameraYielded && stallClock > 0 &&
-                        timeSinceHeartbeat < GL_THREAD_TIMEOUT_MS) {
+                        timeSinceHeartbeat < GL_THREAD_TIMEOUT_MS &&
+                        !restartInProgress.get()) {
                         long timeSinceFrame = now - stallClock;
 
                         // Use longer threshold when native app is active — transient
@@ -5172,6 +5180,29 @@ public class PanoramicCameraGpu {
             return;
         }
 
+        // STALE-POST GUARD (sentry->drive handoff): a stall-restart posted
+        // before or during a reopen can drain AFTER the reopen released
+        // restartInProgress — executing it would tear down a camera that
+        // (re)opened milliseconds ago, inside the BYD HAL's 5-8s first-frame
+        // window, and count a bogus zero-frame restart toward escalation.
+        // Honor the same warmup grace the watchdog applies before posting.
+        // Must precede the zero-frame counting below: returning here leaves
+        // consecutiveZeroFrameRestarts untouched (no reopen happened, so no
+        // zero-frame evidence). The frameCounter == frameCounterAtOpen term
+        // keeps genuine error-driven restarts (frames already flowing)
+        // unimpeded, and a genuinely dead HAL re-trips the stall path on the
+        // first tick past the grace window (same non-re-deferral property as
+        // the watchdog's grace branch).
+        long sinceOpen = lastCameraStartTime > 0
+                ? System.currentTimeMillis() - lastCameraStartTime : Long.MAX_VALUE;
+        if (sinceOpen < FRAME_STALL_WARMUP_GRACE_MS && frameCounter == frameCounterAtOpen) {
+            logger.info("Restart skipped — camera (re)opened " + sinceOpen
+                + "ms ago (< " + FRAME_STALL_WARMUP_GRACE_MS
+                + "ms warmup grace, no frame yet) — stale stall-restart request");
+            restartInProgress.set(false);
+            return;
+        }
+
         // ESCALATION (#3): a bare close/reopen cannot recover a wedged AVM HAL
         // co-consumer state. Empirically the sentry->drive blackout looped 14
         // bare reopens over 2 min with ZERO frames; only a full pipeline
@@ -5551,6 +5582,12 @@ public class PanoramicCameraGpu {
             logger.warn("Restart already in progress — skipping reopenCamera");
             return;
         }
+
+        // Align the stall clock to the handoff START, not the last sentry-era
+        // frame, so any stall path that reads it before the tail's alignment
+        // below measures from here. Pre-first-frame it stays 0 for the same
+        // dead-slot-walk reason as the tail.
+        lastFrameTime = firstFrameReceived ? System.currentTimeMillis() : 0;
 
         logger.info("Reopening AVMCamera...");
 
