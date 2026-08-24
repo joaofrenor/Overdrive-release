@@ -67,6 +67,12 @@ class DaemonStartupManager(
         private const val TAG = "DaemonStartup"
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L  // 30 seconds
 
+        /** A "post-update reset" sentinel older than this is an orphan — the reset script that
+         *  planted it normally removes it seconds later in the same script; 10 minutes is far past
+         *  any plausible reset runtime, so exceeding it means the closing rm was lost and the
+         *  health check may clear the sentinel and relaunch (see relaunchDaemon). */
+        private const val TRANSIENT_SENTINEL_MAX_AGE_MS = 10 * 60_000L
+
         val CORE_DAEMONS: List<DaemonType> = listOf(
             DaemonType.CAMERA_DAEMON,
             DaemonType.SENTRY_DAEMON,
@@ -541,6 +547,16 @@ class DaemonStartupManager(
      *  read failure (caller treats null as "present but unreadable" — a user stop). */
     private val firstLineOf: (String) -> String? = { path ->
         try { java.io.File(path).bufferedReader().use { it.readLine() } } catch (_: Exception) { null }
+    }
+
+    /** Age of a sentinel file in millis via lastModified(), or null when unreadable (0 return —
+     *  missing file or a stat the app UID cannot see; caller fails CLOSED on null). Works cross-UID
+     *  for the same reason fileExists does: the files are 0666 in a searchable /data/local/tmp. */
+    private val sentinelAgeMs: (String) -> Long? = { path ->
+        try {
+            java.io.File(path).lastModified().takeIf { it > 0 }
+                ?.let { System.currentTimeMillis() - it }
+        } catch (_: Exception) { null }
     }
 
     private fun startOptionalDaemonsFromPreferences() {
@@ -1125,13 +1141,43 @@ class DaemonStartupManager(
         // STOPPED = user disable sentinel present, OR the "Vehicle ON only" parked-shutdown marker
         // present. In onOnly the whole stack is terminated on park and MUST NOT be revived by the
         // 30s health-check until the ACC-on edge clears the marker.
-        if (DaemonStopGate.isRelaunchBlocked(
+        //
+        // ONE exception, content- and age-gated: the post-update hard reset plants the sentinel and
+        // removes it in the tail of the same fire-and-forget ADB script. A lost tail leaves an
+        // orphan that would keep the daemon dead for the whole session (only clearStaleSentinels at
+        // the next boot/launch clears it). A sentinel whose first line says "post-update reset" and
+        // that is older than any plausible reset-script runtime is that orphan — clear it and
+        // relaunch. User-stop sentinels ("disabled at" / "disabled by ui at") block all session,
+        // exactly as before.
+        when (DaemonStopGate.relaunchDecision(
                 sentinelPath = type.sentinelPath,
                 markerPath = com.overdrive.app.ui.model.ParkedShutdown.MARKER_PATH,
-                exists = fileExists)) {
-            log.info(TAG, "Health check: ${type.displayName} is stopped " +
-                "(disable sentinel or parked-shutdown marker present) — NOT relaunching")
-            return
+                exists = fileExists,
+                firstLine = firstLineOf,
+                ageMs = sentinelAgeMs,
+                staleAfterMs = TRANSIENT_SENTINEL_MAX_AGE_MS)) {
+            DaemonStopGate.RelaunchDecision.BLOCKED -> {
+                log.info(TAG, "Health check: ${type.displayName} is stopped " +
+                    "(disable sentinel or parked-shutdown marker present) — NOT relaunching")
+                return
+            }
+            DaemonStopGate.RelaunchDecision.ALLOWED_STALE_TRANSIENT -> {
+                log.warn(TAG, "Health check: ${type.displayName} sentinel is a stale post-update " +
+                    "transient (age > ${TRANSIENT_SENTINEL_MAX_AGE_MS / 60000}min — the reset " +
+                    "script's closing rm was lost) — clearing it and relaunching")
+                // The rm also un-wedges the SHELL watchdog (it exits on the same sentinel);
+                // doRelaunchDaemon rewrites/relaunches the watchdog script anyway.
+                adbLauncher.executeShellCommand(
+                    "rm -f ${type.sentinelPath} 2>/dev/null; echo done",
+                    object : AdbDaemonLauncher.LaunchCallback {
+                        override fun onLog(message: String) {}
+                        override fun onLaunched() {}
+                        override fun onError(error: String) {
+                            log.warn(TAG, "Stale transient sentinel rm failed: $error")
+                        }
+                    })
+            }
+            DaemonStopGate.RelaunchDecision.ALLOWED -> { /* normal revive */ }
         }
         doRelaunchDaemon(type)
     }

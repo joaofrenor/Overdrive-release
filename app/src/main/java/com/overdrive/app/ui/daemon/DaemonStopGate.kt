@@ -112,4 +112,43 @@ object DaemonStopGate {
         markerPath: String,
         exists: (String) -> Boolean
     ): Boolean = exists(sentinelPath) || exists(markerPath)
+
+    /** First-line marker of the TRANSIENT sentinel planted (and normally removed in the tail of the
+     *  same fire-and-forget script) by the post-update hard reset (`UpdateLifecycle`). Never written
+     *  by a user stop — user stops write "disabled at …" (daemon self-stop) or
+     *  "disabled by ui at …" (Daemons UI / controllers). */
+    private val TRANSIENT_STOP = Regex("post-update reset")
+
+    enum class RelaunchDecision { ALLOWED, BLOCKED, ALLOWED_STALE_TRANSIENT }
+
+    /**
+     * Health-check policy, content- and age-aware: like [isRelaunchBlocked], but a sentinel that
+     * (a) carries the transient post-update first line AND (b) is older than [staleAfterMs] is
+     * reported as [RelaunchDecision.ALLOWED_STALE_TRANSIENT] — the reset script's closing `rm` was
+     * lost (its removal rides the same fire-and-forget ADB script that planted it), and honoring
+     * the orphan would keep the daemon dead for the whole session.
+     *
+     * Everything else keeps [isRelaunchBlocked] semantics exactly: the park marker always blocks;
+     * user first lines always block; an existing-but-unreadable sentinel (`firstLine` null) or an
+     * unreadable age (`ageMs` null) fails CLOSED to blocked, same rationale as
+     * [isStartBlockedContentAware]'s "existing-but-unreadable = user stop".
+     *
+     * Pure functions over injected predicates — unit-testable without a device or filesystem.
+     */
+    fun relaunchDecision(
+        sentinelPath: String,
+        markerPath: String,
+        exists: (String) -> Boolean,
+        firstLine: (String) -> String?,
+        ageMs: (String) -> Long?,
+        staleAfterMs: Long
+    ): RelaunchDecision {
+        if (exists(markerPath)) return RelaunchDecision.BLOCKED
+        if (!exists(sentinelPath)) return RelaunchDecision.ALLOWED
+        val head = firstLine(sentinelPath) ?: return RelaunchDecision.BLOCKED
+        if (!TRANSIENT_STOP.containsMatchIn(head)) return RelaunchDecision.BLOCKED
+        val age = ageMs(sentinelPath) ?: return RelaunchDecision.BLOCKED
+        return if (age > staleAfterMs) RelaunchDecision.ALLOWED_STALE_TRANSIENT
+               else RelaunchDecision.BLOCKED
+    }
 }

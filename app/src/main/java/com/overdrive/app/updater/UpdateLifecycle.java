@@ -202,21 +202,66 @@ public final class UpdateLifecycle {
         launcher.executeShellScript(script, new AdbDaemonLauncher.LaunchCallback() {
             @Override public void onLog(String m) {}
             @Override public void onLaunched() {
-                // releasePerInstanceResources() — NOT closePersistentConnection.
-                // The latter closes the process-wide shared Dadb that the
-                // long-lived daemonStartupManager.adbLauncher is concurrently
-                // using; that would surface as spurious onError on its
-                // in-flight tasks. We only own this launcher's executor
-                // and tunnel-poll scheduler — release just those.
-                try { launcher.releasePerInstanceResources(); } catch (Exception ignored) {}
-                finishHardReset(onComplete, start, false);
+                verifyCoreSentinelsCleared(launcher, () -> {
+                    // releasePerInstanceResources() — NOT closePersistentConnection.
+                    // The latter closes the process-wide shared Dadb that the
+                    // long-lived daemonStartupManager.adbLauncher is concurrently
+                    // using; that would surface as spurious onError on its
+                    // in-flight tasks. We only own this launcher's executor
+                    // and tunnel-poll scheduler — release just those.
+                    try { launcher.releasePerInstanceResources(); } catch (Exception ignored) {}
+                    finishHardReset(onComplete, start, false);
+                });
             }
             @Override public void onError(String e) {
                 Log.w(TAG, "hard reset error (continuing): " + e);
-                try { launcher.releasePerInstanceResources(); } catch (Exception ignored) {}
-                finishHardReset(onComplete, start, true);
+                verifyCoreSentinelsCleared(launcher, () -> {
+                    try { launcher.releasePerInstanceResources(); } catch (Exception ignored) {}
+                    finishHardReset(onComplete, start, true);
+                });
             }
         });
+    }
+
+    /**
+     * Best-effort verification that the hard-reset script's closing rm actually
+     * removed the transient core disable sentinels. The plant and the rm ride
+     * the SAME fire-and-forget script — a lost tail leaves an orphan sentinel
+     * that suppresses both the shell watchdog and the 30s health check for the
+     * whole session (the health check's stale-transient fallback then only
+     * recovers it after TRANSIENT_SENTINEL_MAX_AGE_MS). One independent
+     * follow-up command closes most of that window. The head-1 grep guard means
+     * a USER stop planted between the script's end and this verification is
+     * never clobbered — only a surviving "post-update reset" line is re-removed.
+     * Runs {@code onDone} on completion or error; falls back to running it
+     * inline if the command cannot even be submitted.
+     */
+    private static void verifyCoreSentinelsCleared(
+            AdbDaemonLauncher launcher, Runnable onDone) {
+        String verify =
+                "for f in /data/local/tmp/camera_daemon.disabled" +
+                " /data/local/tmp/sentry_daemon.disabled" +
+                " /data/local/tmp/acc_sentry_daemon.disabled; do " +
+                "if [ -f \"$f\" ] && head -1 \"$f\" | grep -q 'post-update reset'; then " +
+                "rm -f \"$f\" && echo \"RETRIED:$f\"; fi; done\n" +
+                "echo verified\n";
+        try {
+            launcher.executeShellScript(verify, new AdbDaemonLauncher.LaunchCallback() {
+                @Override public void onLog(String m) {
+                    if (m != null && m.contains("RETRIED:")) {
+                        Log.w(TAG, "post-update sentinel survived hard reset — re-removed: " + m);
+                    }
+                }
+                @Override public void onLaunched() { onDone.run(); }
+                @Override public void onError(String e) {
+                    Log.w(TAG, "sentinel verification error (continuing): " + e);
+                    onDone.run();
+                }
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "sentinel verification could not be submitted (continuing): " + e);
+            onDone.run();
+        }
     }
 
     private static void finishHardReset(Runnable onComplete, long start, boolean withError) {

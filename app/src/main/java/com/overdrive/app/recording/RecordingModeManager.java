@@ -112,6 +112,12 @@ public class RecordingModeManager {
         // (e.g. proximity parked in P) must NOT tear the camera down while BS
         // wants it.
         pipeline.setKeepAlivePredicate(() -> {
+            // Armed sentry is a keep-alive consumer in its OWN right (mirrors
+            // the WS-idle sentryActive snapshot; this makes the predicate
+            // itself authoritative for any future consumer — during sentry
+            // modeActive is false and no RMM mode holds the camera, so without
+            // this rung the predicate reports "tear it down").
+            if (pipeline.isSurveillanceKeepAlive()) return true;
             if (bsKeepWarmActive()) return true;
             // Camera-view (show-camera overlay) is an independent keep-warm reason, same as
             // blind-spot: while it is active the camera/rails stay up regardless of recording
@@ -3191,6 +3197,27 @@ public class RecordingModeManager {
                         return false;
                     }
 
+                    // Symmetric guard to the OFF-direction debounce above: a
+                    // transient clean ON reading contradicting an authoritative
+                    // OFF must not write through. setAccState(true) alone flips
+                    // AccMonitor.isAccOn(), which trips SurveillanceEngineGpu's
+                    // per-frame ACC auto-disable and kills an armed sentry even
+                    // if the daemon-chain dispatch below is dropped. Returning
+                    // early skips BOTH the cache flip and the edge dispatch;
+                    // the AccSentry IPC path stays immediate, exactly as for
+                    // the OFF direction.
+                    if (ipcAuthoritative && !ipcCurrent && isOn) {
+                        if (!confirmHardwareAccOn()) {
+                            logger.info("HW probe read ACC-ON (level=" + level
+                                + ") contradicting authoritative ACC-OFF, but it did NOT "
+                                + "confirm across re-reads — treating as a transient blip, "
+                                + "keeping ACC-OFF (no spurious sentry disarm)");
+                            return false;   // authoritative OFF stands
+                        }
+                        logger.info("HW probe ACC-ON CONFIRMED across re-reads "
+                            + "(was authoritative OFF) — write-through");
+                    }
+
                     if (!ipcAuthoritative || ipcCurrent != isOn) {
                         if (ipcAuthoritative) {
                             logger.info("HW probe disagrees with AccMonitor (ipc="
@@ -3358,6 +3385,46 @@ public class RecordingModeManager {
             }
         }
         return true;   // OFF persisted across every re-read
+    }
+
+    /** Mirror of {@link #confirmHardwareAccOff} for the opposite direction:
+     *  re-read the HAL power level to confirm a genuine ACC-ON that contradicts
+     *  an authoritative ACC-OFF, rejecting a single transient blip (which would
+     *  otherwise flip the AccMonitor cache and kill an armed sentry via the
+     *  engine's ACC auto-disable). Returns true only if a definitive ON read
+     *  (level≥2) persists across the re-reads; a single OFF, a sentinel read,
+     *  an exception, or an interrupt short-circuits to false (keep OFF — never
+     *  disarm on inconclusive evidence). */
+    private boolean confirmHardwareAccOn() {
+        for (int i = 0; i < ACC_OFF_CONFIRM_RETRIES; i++) {
+            try {
+                Thread.sleep(ACC_OFF_CONFIRM_SPACING_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;   // don't disarm on an interrupt — keep OFF
+            }
+            try {
+                int level = readPowerLevelOnce();
+                if (level >= 0 && level <= 3) {
+                    if (level < 2) {
+                        logger.debug("confirmHardwareAccOn: re-read " + (i + 1)
+                            + " came back OFF (level=" + level + ") — transient blip");
+                        return false;
+                    }
+                    // still a definitive ON — keep confirming
+                } else {
+                    // sentinel / unreadable — inconclusive; do not confirm ON
+                    logger.debug("confirmHardwareAccOn: re-read " + (i + 1)
+                        + " sentinel/unreadable (level=" + level + ") — inconclusive");
+                    return false;
+                }
+            } catch (Exception e) {
+                logger.debug("confirmHardwareAccOn: re-read failed (" + e.getMessage()
+                    + ") — inconclusive, keeping OFF");
+                return false;
+            }
+        }
+        return true;   // ON persisted across every re-read
     }
 
     /** Confirmation re-reads for a contradicting ACC-OFF (see {@link
