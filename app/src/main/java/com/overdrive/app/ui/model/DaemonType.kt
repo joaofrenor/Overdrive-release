@@ -66,6 +66,34 @@ object ParkedShutdown {
     const val MAX_AGE_MS = 24L * 60 * 60 * 1000
 }
 
+/**
+ * LocationSidecarService liveness heartbeat, shared between the two daemon processes.
+ *
+ * The sidecar (app UID, SELinux untrusted_app) cannot write /data/local/tmp itself, so
+ * the file is touched by CameraDaemon's SurveillanceIpcServer whenever the sidecar's
+ * UPDATE_GPS stream arrives on port 19877 (throttled to [MIN_TOUCH_INTERVAL_MS]).
+ * SentryDaemon's location monitor then answers "is the sidecar alive?" with a single
+ * stat() instead of forking `dumpsys activity services` every 15 s (5,760 forks + heavy
+ * binder dumps/day). A fresh heartbeat short-circuits the probe; a stale/missing one
+ * (sidecar dead, CameraDaemon down, or pre-heartbeat pipeline) falls back to the exact
+ * dumpsys probe used before, so the restart decision itself is unchanged.
+ */
+object LocationSidecarHeartbeat {
+    const val PATH = "/data/local/tmp/location_sidecar.heartbeat"
+    /** Writer-side throttle: don't touch the file more often than this. */
+    const val MIN_TOUCH_INTERVAL_MS = 15_000L
+    /** Reader-side threshold: 3 missed touches (with margin for the sidecar's parked
+     *  10 s sender cadence) before the dumpsys confirmation probe runs. */
+    const val STALE_AFTER_MS = 60_000L
+
+    /** Pure decision: does this heartbeat mtime prove the sidecar pipeline is alive?
+     *  `lastModifiedMs <= 0` means the file is missing ([java.io.File.lastModified]
+     *  returns 0) — never alive, so legacy installs keep the dumpsys path. */
+    @JvmStatic
+    fun isFresh(lastModifiedMs: Long, nowMs: Long): Boolean =
+        lastModifiedMs > 0 && (nowMs - lastModifiedMs) <= STALE_AFTER_MS
+}
+
 fun DaemonType.localizedName(context: Context): String = context.getString(when (this) {
     DaemonType.CAMERA_DAEMON      -> R.string.daemon_name_camera
     DaemonType.SENTRY_DAEMON      -> R.string.daemon_name_surveillance

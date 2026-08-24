@@ -34,7 +34,21 @@ public class LocationSidecarService extends Service implements LocationListener 
     private static final String TAG = "LocationSidecar";
     private static final String CHANNEL_ID = "location_sidecar";
     private static final int NOTIFICATION_ID = 9999;
-    
+
+    // Sender cadence by screen state. 1s while interactive (driving) — see the
+    // GpsMonitor rationale at the postDelayed site. 10s while the screen is off
+    // (parked): the head unit sets location_mode=0 at park, so the 1s tick was
+    // only re-sending the same cached fix over localhost TCP plus a file-cache
+    // write, all night, ~86,400 times. On wake the very next tick reads
+    // interactive again and the 1s cadence resumes (≤10s late, under RoadSense's
+    // fix-staleness handling and irrelevant while the provider is still warming
+    // up anyway). PowerManager.isInteractive() is the blessed synchronous parked
+    // proxy (see DaemonKeepaliveService.reconcileWakeLockToScreenState).
+    private static final long SENDER_INTERVAL_ACTIVE_MS = 1000L;
+    private static final long SENDER_INTERVAL_PARKED_MS = 10_000L;
+
+    private android.os.PowerManager powerManager;
+
     private LocationManager locationManager;
     private android.os.Handler handler;
     // Dedicated background looper for the GPS callback + periodic sender + file
@@ -243,13 +257,33 @@ public class LocationSidecarService extends Service implements LocationListener 
                 // capping GPS at ~0.25Hz across both the MQTT feed AND the internal
                 // trip track. 1s makes GpsMonitor ~1Hz. Still well under RoadSense's
                 // 5s fix-staleness cutoff; CPU/IPC cost of a localhost write + one
-                // file cache per second is negligible (was 2s originally).
-                handler.postDelayed(this, 1000);
+                // file cache per second is negligible (was 2s originally) — while
+                // DRIVING. Parked (screen off) the tick relaxes to 10s; see the
+                // SENDER_INTERVAL_* constants for the rationale.
+                handler.postDelayed(this,
+                        isScreenInteractive() ? SENDER_INTERVAL_ACTIVE_MS
+                                              : SENDER_INTERVAL_PARKED_MS);
             }
         };
         handler.postDelayed(periodicSender, 5000);
     }
     
+    /**
+     * Synchronous screen-state read used to pick the sender cadence. Fail-open to
+     * "interactive" (the 1s cadence): a failed read must never slow the sender
+     * while actually driving.
+     */
+    private boolean isScreenInteractive() {
+        try {
+            if (powerManager == null) {
+                powerManager = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            }
+            return powerManager == null || powerManager.isInteractive();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     private boolean hasLocationPermission() {
         return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) 
                 == PackageManager.PERMISSION_GRANTED ||

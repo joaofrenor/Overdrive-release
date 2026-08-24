@@ -1661,8 +1661,29 @@ public class AccSentryDaemon {
 
     // ==================== WAKELOCK MANAGEMENT ====================
 
+    /**
+     * Self-expiry bound for AccSentry:Core. The master loop refreshes it every
+     * {@link #WAKE_LOCK_REFRESH_EVERY_TICKS} ticks, so while the loop is healthy the
+     * lock is continuously held exactly as before; if the loop wedges (thread hung on
+     * a HAL/binder call but the process stays alive), the lock now self-expires
+     * within this bound instead of pinning the AP — and the 12 V battery — forever.
+     */
+    private static final long WAKE_LOCK_TIMEOUT_MS = 30L * 60 * 1000;
+    /** Refresh cadence in master-loop ticks (30 × 10 s = 5 min), mirroring the
+     *  tiered-tick pattern used by ISP_VOTE_REASSERT_EVERY_TICKS. */
+    private static final long WAKE_LOCK_REFRESH_EVERY_TICKS = 30;
+
     private static synchronized void acquireWakeLock() {
-        if (wakeLock != null && wakeLock.isHeld()) return;
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                // Timed lock with refcounting off: a repeat acquire only refreshes
+                // the expiry, there is no count to unwind.
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            } catch (Exception e) {
+                log("WakeLock refresh error: " + e.getMessage());
+            }
+            return;
+        }
         if (appContext == null) return;
 
         try {
@@ -1670,10 +1691,26 @@ public class AccSentryDaemon {
             PowerManager pm = (PowerManager) permissiveContext.getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AccSentry:Core");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
-            log("WakeLock Acquired");
+            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            log("WakeLock Acquired (timeout " + (WAKE_LOCK_TIMEOUT_MS / 60000) + " min)");
         } catch (Exception e) {
             log("WakeLock Error: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Extend the timed lock's expiry ONLY if it is currently held. Unlike
+     * {@link #acquireWakeLock()} this can never resurrect a lock that was
+     * deliberately released (G3/G4 onOnly paths) — safe to call from threads that
+     * run in every mode, like the ACC state heartbeat.
+     */
+    private static synchronized void refreshWakeLockIfHeld() {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            } catch (Exception e) {
+                log("WakeLock refresh error: " + e.getMessage());
+            }
         }
     }
 
@@ -4425,6 +4462,16 @@ public class AccSentryDaemon {
             // in enterSentryMode; this only defends against the MCU/BCM
             // silently dropping the flag mid-session.
             final long ISP_VOTE_REASSERT_EVERY_TICKS = 30;  // 30 * 10s = 5 min
+            // Forced re-assert cadence for the WiFi/mobile-data keep-alive. The
+            // per-tick radio check is now an in-process read (see
+            // ensureWifiEnabled) that forks a shell only when the radio actually
+            // reads OFF; this slow unconditional fork is the belt-and-suspenders
+            // against an in-process read that lies (and, for mobile data, the
+            // only cadence — there is no cheap in-process read for the master
+            // switch at this UID). Issue #209 describes a one-shot flip at park,
+            // so a 5-min re-assert comfortably covers it. Net effect: ~8,640
+            // radio-keepalive forks/night collapse to ~288.
+            final long RADIO_REASSERT_EVERY_TICKS = 30;  // 30 * 10s = 5 min
             // Periodic MCU re-wake + peripheral-rail re-assert cadence. On some
             // models the BCM drifts the MCU back to sleep mid-park after the
             // one-shot enterSentryMode wake, which collapses the USB-bridged SD
@@ -4483,10 +4530,19 @@ public class AccSentryDaemon {
 
             while (running && isKeepAliveCommitCurrent(transitionGeneration)) {
                 try {
+                    // 0. Refresh the timed AccSentry:Core wakelock (every 5 min).
+                    //    See WAKE_LOCK_TIMEOUT_MS — a healthy loop keeps the lock
+                    //    continuously held; only a wedged loop lets it lapse.
+                    if (tick % WAKE_LOCK_REFRESH_EVERY_TICKS == 0) {
+                        acquireWakeLock();
+                    }
+
                     // 1. Maintain Network Interface Stability
                     if (!isKeepAliveCommitCurrent(transitionGeneration)) break;
-                    ensureWifiEnabled(transitionGeneration);
-                    if (cellularKeepAliveArmed) {
+                    ensureWifiEnabled(transitionGeneration,
+                            tick % RADIO_REASSERT_EVERY_TICKS == 0);
+                    if (cellularKeepAliveArmed
+                            && tick % RADIO_REASSERT_EVERY_TICKS == 0) {
                         if (!isKeepAliveCommitCurrent(transitionGeneration)) break;
                         ensureMobileDataEnabled(transitionGeneration);
                     }
@@ -5228,7 +5284,8 @@ public class AccSentryDaemon {
      * Checks if Wi-Fi is enabled and forces it ON if not.
      * Equivalent to: Runtime.getRuntime().exec("svc wifi enable");
      */
-    private static void ensureWifiEnabled(long transitionGeneration) {
+    private static void ensureWifiEnabled(long transitionGeneration,
+            boolean forceReassert) {
         // Respect a user's explicit "WiFi off" automation / key-mapping: when the radio
         // action set the suppression flag, the keep-alive stands down so the deliberate
         // off state isn't clobbered every 10s tick. With no such rule the flag is false
@@ -5246,8 +5303,20 @@ public class AccSentryDaemon {
         if (!isKeepAliveCommitCurrent(transitionGeneration)) {
             return;
         }
-        // We use a lightweight check to avoid spamming the shell log
-        // running it blindly is safer for persistence.
+        // Per-tick DETECTION stays at the 10s cadence, but is now an in-process
+        // WifiManager read instead of an unconditional shell fork — previously
+        // this forked `svc wifi enable` every tick, ~8,640 process spawns per
+        // parked night. The fork now runs only when (a) the read says WiFi is
+        // actually OFF (repair within ≤10s of a drop, same as before), (b) the
+        // read failed (fail-open, same posture as the suppression flag), or
+        // (c) on the slow forced re-assert cadence (RADIO_REASSERT_EVERY_TICKS)
+        // as belt-and-suspenders against an in-process read that lies.
+        if (!forceReassert) {
+            Boolean wifiEnabled = readWifiEnabledInProcess();
+            if (wifiEnabled != null && wifiEnabled.booleanValue()) {
+                return;
+            }
+        }
         ShellResult result = execShellResult(
                 CMD_WIFI_ENABLE(),
                 DEFAULT_SHELL_TIMEOUT_MS,
@@ -5257,17 +5326,43 @@ public class AccSentryDaemon {
         }
     }
 
+    private static volatile android.net.wifi.WifiManager cachedWifiManager;
+
+    /**
+     * In-process read of the WiFi master switch, used to gate the keep-alive's
+     * shell fork. Returns null when the read is unavailable (no context yet, or
+     * the service lookup/binder call failed) — callers treat null as "unknown"
+     * and fall back to the unconditional shell re-assert, preserving the old
+     * fail-open behavior.
+     */
+    private static Boolean readWifiEnabledInProcess() {
+        try {
+            android.net.wifi.WifiManager wm = cachedWifiManager;
+            if (wm == null) {
+                if (appContext == null) return null;
+                Context permissiveContext = new PermissionBypassContext(appContext);
+                wm = (android.net.wifi.WifiManager)
+                        permissiveContext.getSystemService(Context.WIFI_SERVICE);
+                cachedWifiManager = wm;
+            }
+            return wm == null ? null : Boolean.valueOf(wm.isWifiEnabled());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /**
      * Cellular counterpart of {@link #ensureWifiEnabled} (issue #209). On some firmware
      * (reported on Seal 2025 / system 2506) the system flips the mobile-data master
      * switch off at ACC-OFF even though the sentry rail hold keeps the modem powered —
      * so parked recording works but cellular connectivity (Tailscale etc.) drops while
-     * WiFi survives. Re-asserts each tick:
+     * WiFi survives. Re-asserts on the RADIO_REASSERT_EVERY_TICKS cadence (5 min —
+     * there is no cheap in-process read for the master switch at this UID, and #209
+     * describes a one-shot flip at park, so per-tick forking bought nothing):
      *   svc data enable                                — repair the master switch
      *   settings put global mobile_data_always_on 1   — keep the bearer up even when
      *                                                    the framework would drop it
-     * Both are idempotent and cheap; they run as one shell invocation to keep the
-     * per-tick process spawn count identical to the WiFi path (one each).
+     * Both are idempotent and cheap; they run as one shell invocation per re-assert.
      *
      * <p>Only called when the session was ARMED — the user opted in via the
      * "Keep mobile data awake while parked" setting AND mobile data was ON at sentry
@@ -6358,6 +6453,7 @@ public class AccSentryDaemon {
         }
         accHeartbeatThread = new Thread(() -> {
             log("ACC state heartbeat started (30s interval)");
+            long beat = 0;
             while (running
                     && !Thread.currentThread().isInterrupted()) {
                 try {
@@ -6366,6 +6462,14 @@ public class AccSentryDaemon {
                     return;
                 }
                 try {
+                    // Refresh the timed AccSentry:Core lock every 10 beats (5 min).
+                    // This thread runs in EVERY mode — it is what keeps the lock
+                    // from lapsing while DRIVING, when the parked master loop (the
+                    // other refresh site) isn't running. Held-only refresh, so a
+                    // G3/G4 deliberate release stays released.
+                    if (++beat % 10 == 0) {
+                        refreshWakeLockIfHeld();
+                    }
                     pumpFallbackReconcilerRetries();
                     long callbackSequenceBeforeRead =
                             currentAccObservationSequence();

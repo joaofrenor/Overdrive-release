@@ -654,6 +654,13 @@ object UnifiedConfigManager {
         // returns on pct<=0 BEFORE the cutoff compare, so a 0 cutoff can never
         // arm. Default 10 matches SocCutoffMonitor.DEFAULT_CUTOFF_PERCENT.
         if (!power.has("lowSocCutoffPercent")) power.put("lowSocCutoffPercent", 10)
+        // Parked wake-budget knobs (onAndOff mode; onOnly stands these down
+        // entirely via G6). Defaults preserve the shipping cadences exactly —
+        // raising them is an opt-in 12 V battery saving at the cost of slower
+        // dead-process recovery while parked. See ProcessRevivalReceiver /
+        // DaemonStartupManager for the cost math.
+        if (!power.has("parkedRevivalMinutes")) power.put("parkedRevivalMinutes", 5)
+        if (!power.has("parkedHealthCheckSeconds")) power.put("parkedHealthCheckSeconds", 30)
 
         // Recording defaults. The canonical key is `recordingQuality` (ECONOMY..MAX).
         // `quality` is the legacy mirror; `bitrate` (LOW/MEDIUM/HIGH) is no longer
@@ -2326,6 +2333,28 @@ object UnifiedConfigManager {
     fun isMobileDataKeepAliveEnabled(): Boolean =
         try { (loadConfig().optJSONObject("surveillance")?.optBoolean("mobileDataKeepAlive", false)) ?: false }
         catch (t: Throwable) { false }
+
+    /** Revival-alarm interval (minutes) used by ProcessRevivalReceiver while the
+     *  screen is off (parked). Default 5 = the shipping cadence, so absent/old
+     *  configs are byte-identical to the prior build; a user can raise it (e.g.
+     *  30) to cut the ~576 exact-alarm wakes/day a parked night costs, trading
+     *  slower everything-died recovery. Interactive (driving) scheduling always
+     *  uses the fixed 5-min cadence regardless of this key. Fail-safe default on
+     *  read error. */
+    @JvmStatic
+    fun getParkedRevivalIntervalMinutes(): Int =
+        try { (loadConfig().optJSONObject("power")?.optInt("parkedRevivalMinutes", 5)) ?: 5 }
+        catch (t: Throwable) { 5 }
+
+    /** DaemonStartupManager health-check interval (seconds) while the screen is
+     *  off (parked). Default 30 = the shipping cadence. Raising it cuts the
+     *  per-30s adb/dadb shell session + ps walk while parked, trading slower
+     *  daemon-crash recovery. Interactive checks always run at the fixed 30 s
+     *  cadence regardless of this key. Fail-safe default on read error. */
+    @JvmStatic
+    fun getParkedHealthCheckSeconds(): Int =
+        try { (loadConfig().optJSONObject("power")?.optInt("parkedHealthCheckSeconds", 30)) ?: 30 }
+        catch (t: Throwable) { 30 }
 
     /** The hotspot config section — the USER'S INTENT for the WiFi hotspot:
      *  {enabled, ssid, password, dataCapMb, dataUsedBytes, proxySystemWide,

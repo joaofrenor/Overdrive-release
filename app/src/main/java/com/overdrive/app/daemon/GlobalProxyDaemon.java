@@ -23,8 +23,6 @@ public class GlobalProxyDaemon {
     private static String WAKE_LOCK_PATH() { return Safe.s("kb7HnwNgcQAsfjzzZ2HOBMxdOhkMxwXzhyFBtedHnSE="); }
     /** /sys/power/wake_unlock */
     private static String WAKE_UNLOCK_PATH() { return Safe.s("kb7HnwNgcQAsfjzzZ2HOBFL9LU9wOcz7uvaGd3r+PHU="); }
-    /** svc power stayon true */
-    private static String SVC_POWER_ON() { return Safe.s("evL2bKzQb67Tf3KRHg1cMVG8PSjiOvOcAsdtUSiirz4="); }
     /** svc power stayon false */
     private static String SVC_POWER_OFF() { return Safe.s("evL2bKzQb67Tf3KRHg1cMaUQ0s15R3JRQ4W151UI/Rs="); }
     /** /data/local/tmp/singbox_config.json */
@@ -97,6 +95,10 @@ public class GlobalProxyDaemon {
 
             while (true) {
                 Thread.sleep(60000);
+                // Refresh the timed sysfs wakelock each minute so it never lapses
+                // while we're alive, yet self-expires within WAKE_LOCK_TIMEOUT_NS
+                // if this process is SIGKILLed (shutdown hooks don't run then).
+                acquireWakeLock();
                 log("Proxy still running...");
             }
         } catch (Exception e) {
@@ -111,20 +113,32 @@ public class GlobalProxyDaemon {
     private static final String WAKELOCK_TAG = "GlobalProxyDaemon";
 
     /**
+     * Sysfs wakelock timeout in nanoseconds (5 minutes). The kernel drops the
+     * lock on its own after this, so a SIGKILLed daemon (whose shutdown hook
+     * never runs) cannot leave the CPU pinned forever; the 60s keep-alive loop
+     * re-asserts it while the daemon is alive.
+     */
+    private static final long WAKE_LOCK_TIMEOUT_NS = 5L * 60L * 1_000_000_000L;
+
+    /**
      * Acquire a partial WakeLock using shell commands.
      * This keeps the CPU running even when the screen is off.
      */
     private static void acquireWakeLock() {
         try {
-            // Use dumpsys to acquire a wakelock via shell
-            // This works for processes running as shell/root
-            execShell("echo " + WAKELOCK_TAG + " > " + WAKE_LOCK_PATH());
-            log("WakeLock acquired - CPU will stay awake");
+            // Timed form: "name timeout_ns" — auto-expires in the kernel.
+            // This works for processes running as shell/root.
+            execShell("echo " + WAKELOCK_TAG + " " + WAKE_LOCK_TIMEOUT_NS
+                    + " > " + WAKE_LOCK_PATH());
+            log("WakeLock acquired (timed) - CPU will stay awake");
         } catch (Exception e) {
-            log("WakeLock acquisition via sysfs failed, trying alternative: " + e.getMessage());
-            // Alternative: use svc power command
-            execShell(SVC_POWER_ON());
-            log("WakeLock alternative: svc power stayon true");
+            // No fallback: `svc power stayon true` pins the DISPLAY on (not just
+            // the CPU) and only a clean shutdown would ever undo it. Better to
+            // run unlocked — while sentry is active AccSentryDaemon holds the AP
+            // awake anyway, and when the stack parks down this daemon must not
+            // be the thing keeping the 12 V battery draining.
+            log("WakeLock acquisition via sysfs failed, continuing without lock: "
+                    + e.getMessage());
         }
     }
 
